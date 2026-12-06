@@ -1,0 +1,271 @@
+name: Static site
+
+# Reusable pipeline: verify on every PR, preview on Cloudflare PRs,
+# deploy + smoke test on the default branch. See docs/DESIGN.md.
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: github-pages | cloudflare-workers | cloudflare-pages
+        type: string
+        required: true
+      working-directory:
+        type: string
+        default: .
+      node-version:
+        type: string
+        default: '22'
+      build-command:
+        description: Overrides the detected build command. "none" skips the build.
+        type: string
+        default: ''
+      test-command:
+        description: Overrides the detected test command. "none" skips tests.
+        type: string
+        default: ''
+      output-dir:
+        description: Overrides the detected output folder (relative to working-directory).
+        type: string
+        default: ''
+      preview:
+        description: Create a Cloudflare preview for each pull request.
+        type: boolean
+        default: true
+      cloudflare-project-name:
+        description: Cloudflare Pages project name (cloudflare-pages only).
+        type: string
+        default: ''
+      wrangler-environment:
+        description: Wrangler --env name (cloudflare-workers only).
+        type: string
+        default: ''
+      wrangler-version:
+        type: string
+        default: '4'
+      wrangler-args:
+        description: Extra arguments appended to the production Wrangler command, e.g. --keep-vars.
+        type: string
+        default: ''
+      smoke-path:
+        description: Path checked after deploying. Empty skips the smoke test.
+        type: string
+        default: /
+      smoke-status:
+        type: string
+        default: '200'
+      smoke-text:
+        description: Text the smoke response must contain.
+        type: string
+        default: ''
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
+    outputs:
+      url:
+        description: URL of the production deployment or the PR preview.
+        value: ${{ jobs.deploy-pages.outputs.url || jobs.cloudflare.outputs.url }}
+
+jobs:
+  verify:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - name: Check inputs and choose mode
+        id: mode
+        env:
+          TARGET: ${{ inputs.target }}
+          PROJECT: ${{ inputs.cloudflare-project-name }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+          PREVIEW: ${{ inputs.preview }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          case "$TARGET" in
+            github-pages|cloudflare-workers) ;;
+            cloudflare-pages) [ -n "$PROJECT" ] || { echo "::error::cloudflare-project-name is required for cloudflare-pages"; exit 1; } ;;
+            *) echo "::error::unknown target '$TARGET'"; exit 1 ;;
+          esac
+          mode=verify
+          if [ "$EVENT" = push ] || [ "$EVENT" = workflow_dispatch ]; then
+            [ "$REF" = "$DEFAULT_REF" ] && mode=production
+          elif [ "$EVENT" = pull_request ] && [ "$TARGET" != github-pages ] && [ "$PREVIEW" = true ]; then
+            # Secrets are not available to PRs from forks.
+            [ "$SAME_REPO" = true ] && mode=preview
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "### Pipeline mode: \`$mode\` (target \`$TARGET\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v6
+
+      - name: Configure Pages
+        id: pages
+        if: inputs.target == 'github-pages' && steps.mode.outputs.mode == 'production'
+        uses: actions/configure-pages@v5
+
+      - name: Build
+        id: build
+        uses: seonyoungyoo16/deploy-pipeline/.github/actions/build@v1
+        env:
+          # Sites served from /<repo>/ can read these to set their base path.
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}/
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          node-version: ${{ inputs.node-version }}
+          build-command: ${{ inputs.build-command }}
+          test-command: ${{ inputs.test-command }}
+          output-dir: ${{ inputs.output-dir }}
+
+      - name: Upload Pages artifact
+        if: inputs.target == 'github-pages' && steps.mode.outputs.mode == 'production'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ inputs.working-directory }}/${{ steps.build.outputs.output-dir }}
+
+  deploy-pages:
+    needs: verify
+    if: inputs.target == 'github-pages' && needs.verify.outputs.mode == 'production'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages-${{ github.repository }}
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Smoke test
+        if: inputs.smoke-path != ''
+        uses: seonyoungyoo16/deploy-pipeline/.github/actions/smoke@v1
+        with:
+          url: ${{ steps.deployment.outputs.page_url }}
+          path: ${{ inputs.smoke-path }}
+          status: ${{ inputs.smoke-status }}
+          text: ${{ inputs.smoke-text }}
+
+  cloudflare:
+    needs: verify
+    if: startsWith(inputs.target, 'cloudflare-') && (needs.verify.outputs.mode == 'production' || needs.verify.outputs.mode == 'preview')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: cloudflare-${{ github.repository }}-${{ needs.verify.outputs.mode == 'preview' && github.event.pull_request.number || 'production' }}
+      cancel-in-progress: ${{ needs.verify.outputs.mode == 'preview' }}
+    environment:
+      name: ${{ needs.verify.outputs.mode == 'preview' && 'preview' || 'production' }}
+      url: ${{ steps.url.outputs.url }}
+    outputs:
+      url: ${{ steps.url.outputs.url }}
+    steps:
+      - name: Check Cloudflare secrets
+        env:
+          TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          [ -n "$TOKEN" ] && [ -n "$ACCOUNT" ] || { echo "::error::Set CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets and pass them with 'secrets: inherit'"; exit 1; }
+
+      - uses: actions/checkout@v6
+
+      # Wrangler bundles the Worker from source, so rebuild here instead of passing an artifact.
+      - name: Build
+        id: build
+        uses: seonyoungyoo16/deploy-pipeline/.github/actions/build@v1
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          node-version: ${{ inputs.node-version }}
+          build-command: ${{ inputs.build-command }}
+          test-command: ${{ inputs.test-command }}
+          output-dir: ${{ inputs.output-dir }}
+          run-tests: 'false'
+
+      - name: Choose Wrangler command
+        id: command
+        env:
+          TARGET: ${{ inputs.target }}
+          MODE: ${{ needs.verify.outputs.mode }}
+          PR: ${{ github.event.pull_request.number }}
+          OUT: ${{ steps.build.outputs.output-dir }}
+          PROJECT: ${{ inputs.cloudflare-project-name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EXTRA: ${{ inputs.wrangler-args }}
+        run: |
+          if [ "$TARGET" = cloudflare-workers ]; then
+            if [ "$MODE" = preview ]; then cmd="preview --name pr-$PR"; else cmd="deploy"; fi
+          else
+            branch="$DEFAULT_BRANCH"; [ "$MODE" = preview ] && branch="pr-$PR"
+            cmd="pages deploy $OUT --project-name=$PROJECT --branch=$branch"
+          fi
+          [ "$MODE" = production ] && [ -n "$EXTRA" ] && cmd="$cmd $EXTRA"
+          echo "command=$cmd" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy with Wrangler
+        id: wrangler
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: ${{ inputs.working-directory }}
+          wranglerVersion: ${{ inputs.wrangler-version }}
+          packageManager: ${{ steps.build.outputs.package-manager != 'none' && steps.build.outputs.package-manager || 'npm' }}
+          environment: ${{ inputs.wrangler-environment }}
+          gitHubToken: ${{ secrets.GITHUB_TOKEN }}
+          command: ${{ steps.command.outputs.command }}
+
+      - name: Resolve URL
+        id: url
+        env:
+          PREVIEW_URL: ${{ steps.wrangler.outputs.preview-url }}
+          DEPLOY_URL: ${{ steps.wrangler.outputs.deployment-url }}
+        run: |
+          url="${PREVIEW_URL:-$DEPLOY_URL}"
+          [ -n "$url" ] || { echo "::error::Wrangler did not report a deployment URL"; exit 1; }
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Deployed: $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment preview URL
+        if: needs.verify.outputs.mode == 'preview'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          URL: ${{ steps.url.outputs.url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --edit-last --create-if-none \
+            --body "미리보기: $URL (커밋 ${SHA:0:7})"
+
+      - name: Smoke test
+        if: inputs.smoke-path != ''
+        uses: seonyoungyoo16/deploy-pipeline/.github/actions/smoke@v1
+        with:
+          url: ${{ steps.url.outputs.url }}
+          path: ${{ inputs.smoke-path }}
+          status: ${{ inputs.smoke-status }}
+          text: ${{ inputs.smoke-text }}
+
+  cleanup-preview:
+    if: github.event.action == 'closed' && inputs.target == 'cloudflare-workers' && inputs.preview && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - name: Delete Workers preview
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: ${{ inputs.working-directory }}
+          wranglerVersion: ${{ inputs.wrangler-version }}
+          packageManager: npm
+          environment: ${{ inputs.wrangler-environment }}
+          command: preview delete --name pr-${{ github.event.pull_request.number }} --skip-confirmation

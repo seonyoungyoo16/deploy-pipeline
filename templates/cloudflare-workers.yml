@@ -1,0 +1,22 @@
+# Installed from deploy-pipeline. Options: docs/USAGE.md
+name: Site
+
+on:
+  push:
+    branches: [__BRANCH__]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: write
+  pull-requests: write
+
+jobs:
+  site:
+    uses: seonyoungyoo16/deploy-pipeline/.github/workflows/static-site.yml@v1
+    with:
+      target: cloudflare-workers
+__WITH__
+    secrets: inherit

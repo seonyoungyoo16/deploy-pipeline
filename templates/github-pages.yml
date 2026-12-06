@@ -1,0 +1,20 @@
+# Installed from deploy-pipeline. Options: docs/USAGE.md
+name: Site
+
+on:
+  push:
+    branches: [__BRANCH__]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  site:
+    uses: seonyoungyoo16/deploy-pipeline/.github/workflows/static-site.yml@v1
+    with:
+      target: github-pages
+__WITH__

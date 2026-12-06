@@ -1,0 +1,21 @@
+name: Smoke test deployment
+description: Requests the deployed URL until it returns the expected status and optional text.
+inputs:
+  url:
+    required: true
+  path:
+    default: /
+  status:
+    default: '200'
+  text:
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        SMOKE_PATH: ${{ inputs.path }}
+        SMOKE_STATUS: ${{ inputs.status }}
+        SMOKE_TEXT: ${{ inputs.text }}
+      run: bash "$GITHUB_ACTION_PATH/smoke.sh" "$URL" "$SMOKE_PATH" "$SMOKE_STATUS" "$SMOKE_TEXT"
